@@ -19,7 +19,11 @@ from visualization_utils import (
 # ===== EXPERIMENT MODE CONTROL =====
 # Set to None for new experiment, or provide folder path to continue from previous run
 # Example: "growingnn_analysis/exp_20240315_123456"
-CONTINUE_FROM = "growingnn_analysis\exp_20250525_123657"  
+#CONTINUE_FROM = "growingnn_analysis\exp_20250525_123658"  
+#CONTINUE_FROM = None
+CONTINUE_FROM = "growingnn_analysis\exp_20251116_145357"  
+
+
 # ===================================
 
 # Configure logging
@@ -47,15 +51,27 @@ DATASETS = [
 
 # Define parameter ranges to explore
 PARAMETER_GRID = {
-    'epochs': [10],
-    'generations': [5],
-    'hidden_size': [32, 64],
-    'batch_size': [32, 64],
-    'simulation_set_size': [50, 100, 200],
-    'simulation_time': [30, 60, 500],
-    'simulation_epochs': [10, 20],
-    'simulation_scheduler_type': ['constant', 'progress_check']
+    'epochs': [100],
+    'generations': [10, 20],
+    'hidden_size': [64],
+    'batch_size': [64],
+    'simulation_set_size': [100],
+    'simulation_time': [60],
+    'simulation_epochs': [10],
+    'simulation_scheduler_type': ['progress_check']
 }
+
+PARAMETER_GRID_TEST = {
+    'epochs': [1, 2],
+    'generations': [1],
+    'hidden_size': [3],
+    'batch_size': [64],
+    'simulation_set_size': [10],
+    'simulation_time': [5],
+    'simulation_epochs': [1],
+    'simulation_scheduler_type': ['constant']
+}
+PARAMETER_GRID = PARAMETER_GRID
 
 def format_time_remaining(seconds):
     """Format time remaining in a human-readable format."""
@@ -218,9 +234,10 @@ def run_parameter_analysis():
             params = dict(zip(param_names, param_values))
             
             # Skip if this experiment was already completed
-            if is_experiment_completed(previous_results, dataset, params):
-                logging.info(f"Skipping already completed experiment for {dataset} with params {params}")
-                continue
+            if CONTINUE_FROM is not None:
+                if is_experiment_completed(previous_results, dataset, params):
+                    logging.info(f"Skipping already completed experiment for {dataset} with params {params}")
+                    continue
             
             # Update progress
             completed_experiments += 1
@@ -359,9 +376,9 @@ def print_summary(results_df):
         # Parameter importance
         if len(successful) > 0:
             print("\nParameter importance (correlation with accuracy):")
-            for param in PARAMETER_GRID.keys():
-                correlation = successful[param].corr(successful['accuracy'])
-                print(f"  {param}: {correlation:.4f}")
+            # for param in PARAMETER_GRID.keys():
+            #     correlation = successful[param].corr(successful['accuracy'])
+            #     print(f"  {param}: {correlation:.4f}")
 
 if __name__ == '__main__':
     try:
