@@ -21,7 +21,7 @@ from visualization_utils import (
 # Example: "growingnn_analysis/exp_20240315_123456"
 #CONTINUE_FROM = "growingnn_analysis\exp_20250525_123658"  
 #CONTINUE_FROM = None
-CONTINUE_FROM = None
+CONTINUE_FROM = "growingnn_analysis\exp_20251117_230914"
 
 
 # ===================================
@@ -46,13 +46,13 @@ DATASETS = [
     'TwoLeadECG',     # 2 classes, 1162 samples, shape: (1162, 82) - 95,284 total points
     'MoteStrain',     # 2 classes, 1272 samples, shape: (1272, 84) - 106,848 total points
     'SwedishLeaf',    # 15 classes, 1125 samples, shape: (1125, 128) - 144,000 total points
-    'ElectricDevices' # 7 classes, 16637 samples, shape: (16637, 96) - 1,597,152 total points
+    #'ElectricDevices' # 7 classes, 16637 samples, shape: (16637, 96) - 1,597,152 total points
 ]
 
 # Define parameter ranges to explore
 PARAMETER_GRID = {
     'epochs': [100],
-    'generations': [10],
+    'generations': [15, 20],
     'hidden_size': [64],
     'batch_size': [64],
     'simulation_set_size': [100],
@@ -60,8 +60,8 @@ PARAMETER_GRID = {
     'simulation_epochs': [10],
     'simulation_scheduler_type': ['progress_check'],
     
-    'SAFE_word_length': [4, 6],
-    'SAFE_ALPHABET_SIZE': [4, 12]
+    'SAFE_word_length': [6],
+    'SAFE_ALPHABET_SIZE': [4]
     
 }
 
