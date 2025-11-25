@@ -17,7 +17,7 @@ import logging
 import os
 from typing import List, Tuple, Dict, Union, Any
 
-# Third-party imports - Data processing
+# Third-party imports - Data processin
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
@@ -34,6 +34,8 @@ from tensorflow.keras.regularizers import l2
 from tensorflow.keras.optimizers import Adam
 
 # Local imports
+import sys
+sys.path.append(r"D:/repos/growingnn")
 import growingnn as gnn
 
 # Configure logging with clear stage separators
@@ -183,13 +185,12 @@ def build_and_train_nn(x_train, y_train, x_val, y_val, vocab_size, input_length,
     return model, history
 
 
-import growingnn as gnn
-import os
 def train_growingnn(x_train, y_train, x_val, y_val, labels, input_size, hidden_size, output_size, 
                      epochs=10, generations=5, model_name="growingnn_model", is_cnn=False,
                      batch_size=12, simulation_set_size=20, simulation_alg='montecarlo',
                      optimizer='sgd', simulation_time=60, simulation_epochs=20,
-                     simulation_scheduler_type='progress_check'):
+                     simulation_scheduler_type='progress_check',
+                     optimization_factor=0.5, stopper_factor=0.95):
     """
     Train a GrowingNN model with proper shape handling
     
@@ -297,15 +298,18 @@ def train_growingnn(x_train, y_train, x_val, y_val, labels, input_size, hidden_s
             ),
             loss_function=gnn.Loss.multiclass_cross_entropy,
             optimizer=optimizer_obj,
-            input_paths=1
+            input_paths=1,
+            simulation_score=gnn.Simulation_score(weight_countW=optimization_factor),         # NEW
+            stopper=gnn.AccuracyStopper(target_accuracy=stopper_factor)                  # NEW
         )
 
         logging.info("GrowingNN model training complete")
         
         # Evaluate the model
         accuracy = trained_model.evaluate(x_val, y_val)
+        params = trained_model.get_parametr_count()
         logging.info(f"GrowingNN Validation Accuracy: {accuracy:.4f}")
-        return {'accuracy': accuracy}
+        return {'accuracy': accuracy, 'params': params}
         
     except Exception as e:
         logging.error(f"GrowingNN training failed: {str(e)}")
