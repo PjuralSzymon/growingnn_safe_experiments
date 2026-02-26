@@ -22,7 +22,7 @@ from visualization_utils import (
 # Set to None for new experiment, or provide folder path to continue from previous run
 # Example: "growingnn_analysis/exp_20240315_123456"
 # CONTINUE_FROM = None
-CONTINUE_FROM = "growingnn_analysis\\exp_20251125_011225"
+CONTINUE_FROM = None
 
 # ===================================
 

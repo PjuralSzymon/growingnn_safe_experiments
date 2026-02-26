@@ -1,6 +1,8 @@
 # Experiment results
+growingnn_analysis/
 experiments/
 results/
+dataset/
 *.png
 *.jpg
 *.jpeg

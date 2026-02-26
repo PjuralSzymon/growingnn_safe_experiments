@@ -21,7 +21,7 @@ from visualization_utils import (
 # Example: "growingnn_analysis/exp_20240315_123456"
 #CONTINUE_FROM = "growingnn_analysis\exp_20250525_123658"  
 #CONTINUE_FROM = None
-CONTINUE_FROM = "growingnn_analysis\exp_20251125_011225"
+CONTINUE_FROM = None
 
 
 # ===================================
@@ -31,15 +31,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 # Define datasets for experiments (using a subset for faster analysis)
 DATASETS = [
-    'Coffee',         # 2 classes, 56 samples, shape: (56, 286) - 16,016 total points
-    'Beef',           # 5 classes, 60 samples, shape: (60, 470) - 28,200 total points
-    'OliveOil',       # 4 classes, 60 samples, shape: (60, 570) - 34,200 total points
-    'ECG200',         # 2 classes, 200 samples, shape: (200, 96) - 19,200 total points
-    'GunPoint',       # 2 classes, 200 samples, shape: (200, 150) - 30,000 total points
-    'Lightning2',     # 2 classes, 121 samples, shape: (121, 637) - 77,077 total points
-    'ArrowHead',      # 3 classes, 211 samples, shape: (211, 251) - 52,961 total points
-    'SonyAIBORobotSurface1', # 2 classes, 621 samples, shape: (621, 70) - 43,470 total points
-    'SonyAIBORobotSurface2', # 2 classes, 980 samples, shape: (980, 65) - 63,700 total points
+    # 'Coffee',         # 2 classes, 56 samples, shape: (56, 286) - 16,016 total points
+    # 'Beef',           # 5 classes, 60 samples, shape: (60, 470) - 28,200 total points
+    # 'OliveOil',       # 4 classes, 60 samples, shape: (60, 570) - 34,200 total points
+    # 'ECG200',         # 2 classes, 200 samples, shape: (200, 96) - 19,200 total points
+    # 'GunPoint',       # 2 classes, 200 samples, shape: (200, 150) - 30,000 total points
+    # 'Lightning2',     # 2 classes, 121 samples, shape: (121, 637) - 77,077 total points
+    # 'ArrowHead',      # 3 classes, 211 samples, shape: (211, 251) - 52,961 total points
+    # 'SonyAIBORobotSurface1', # 2 classes, 621 samples, shape: (621, 70) - 43,470 total points
+    # 'SonyAIBORobotSurface2', # 2 classes, 980 samples, shape: (980, 65) - 63,700 total points
     'Adiac',          # 37 classes, 781 samples, shape: (781, 176) - 137,456 total points
     'ECGFiveDays',    # 2 classes, 884 samples, shape: (884, 136) - 120,224 total points
     'ItalyPowerDemand', # 2 classes, 1096 samples, shape: (1096, 24) - 26,304 total points
@@ -110,7 +110,7 @@ BATCH_SIZE_PER_DATASET = {
 # Define parameter ranges to explore
 PARAMETER_GRID = {
     'epochs': [100],
-    'generations': [5, 10, 15],
+    'generations': [10],
     'hidden_size': [64],
     'batch_size': ['X'],
     'simulation_set_size': [100],
@@ -121,7 +121,7 @@ PARAMETER_GRID = {
     'SAFE_word_length': ['X'],
     'SAFE_ALPHABET_SIZE': ['X'],
 
-    'optimization_factor': [0.0, 0.5, 1.0, 2.0],
+    'optimization_factor': [0.0, 1.0],
 
     
 }
@@ -359,7 +359,6 @@ def run_parameter_analysis():
                 simulation_epochs=params['simulation_epochs'],
                 simulation_scheduler_type=params['simulation_scheduler_type'],
                 model_name=f"growingnn_{dataset}_{i}",
-                is_cnn=False,
                 optimization_factor=params['optimization_factor']
             )
             

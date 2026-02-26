@@ -1,30 +1,32 @@
 """
-Time Series Classification using SAX and Neural Networks
+Time Series Classification using SAFE (SAX + Bag-of-Words) and GrowingNN
 
-This module implements a time series classification system using Symbolic Aggregate approXimation (SAX)
-and neural networks (both standard and GrowingNN). The pipeline consists of:
-1. Data loading and normalization
-2. SAX transformation
-3. Word extraction from symbolic sequences
-4. Document vectorization
-5. Neural network training (standard or GrowingNN)
+Pipeline:
+1. Load and z-normalize UCR/UEA time series
+2. PAA (Piecewise Aggregate Approximation)
+3. SAX discretization on PAA segments
+4. Sliding-window word extraction
+5. Bag-of-words frequency vectors (SAFE representation)
+6. GrowingNN training and evaluation
 
-Author: Unknown
+Author: rewritten for SAFE + GrowingNN only
 """
 
-# Standard library imports
+# ===================== Imports =====================
+
 import logging
 import os
-from typing import List, Tuple, Dict, Union, Any
+from typing import List, Dict, Tuple
 
-# Third-party imports - Data processin
 import numpy as np
-import pandas as pd
 from scipy.stats import norm
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from sktime.datasets import load_UCR_UEA_dataset
 
+import sys
+sys.path.append(r"D:/repos/growingnn")
+import growingnn as gnn
 # Third-party imports - Deep Learning
 from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
@@ -33,616 +35,499 @@ from tensorflow.keras.layers import Embedding, GlobalAveragePooling1D, Dense, Dr
 from tensorflow.keras.regularizers import l2
 from tensorflow.keras.optimizers import Adam
 
-# Local imports
-import sys
-sys.path.append(r"D:/repos/growingnn")
-import growingnn as gnn
-
-# Configure logging with clear stage separators
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# ===================== Config =====================
 
 class Config:
     """Configuration class to hold all hyperparameters and settings."""
-    
+
     class SAX:
-        """SAX transformation settings"""
+        """SAX/SAFE transformation settings."""
+        # Number of discrete symbols in SAX alphabet
         ALPHABET_SIZE = 8
+        # Length of each "word" over SAX symbols
         WORD_LENGTH = 4
-    
-    class NeuralNetwork:
-        """Neural network settings"""
-        EMBEDDING_DIM = 4
-        DROPOUT_RATE = 0.1
-        L2_LAMBDA = 1e-4
-        EPOCHS = 20
-        BATCH_SIZE = 32
-        HIDDEN_UNITS = 32
-    
+        # Number of PAA segments (None → derived from series length)
+        PAA_SEGMENTS = None  # or set e.g. 16
+
     class GrowingNN:
-        """GrowingNN specific settings"""
+        """GrowingNN specific settings."""
+        EPOCHS = 20
+        GENERATIONS = 5
+        HIDDEN_UNITS_FACTOR = 1.0  # hidden_size = HIDDEN_UNITS_FACTOR * input_size
+        BATCH_SIZE = 12
         SIMULATION_TIME = 60
         SIMULATION_EPOCHS = 20
         SIMULATION_SET_SIZE = 20
-        BATCH_SIZE = 12
         LEARNING_RATE = 0.03
         LR_DECAY = 0.8
-    
+        SIMULATION_ALG = "montecarlo"           # 'montecarlo', 'greedy', 'random'
+        SIMULATION_SCHEDULER_TYPE = "progress_check"  # 'progress_check', 'constant'
+        OPTIMIZER = "adam"                       # 'sgd' or 'adam'
+        OPTIMIZATION_FACTOR = 0.5               # weight_countW factor in Simulation_score
+        STOPPER_TARGET_ACCURACY = 0.95          # target accuracy for AccuracyStopper
+
     class Training:
-        """General training settings"""
+        """General training settings."""
         VALIDATION_SPLIT = 0.2
         RANDOM_SEED = 42
 
-def log_stage(stage_title):
-    logging.info("\n" + "="*80)
-    logging.info("---- %s ----", stage_title)
-    logging.info("="*80)
 
-# ------------------------ Step 1: Load and Normalize Time Series ------------------------
-def load_and_normalize_time_series(dataset_name, split='train'):
+# ===================== Logging helpers =====================
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+def log_stage(stage_title: str) -> None:
+    logging.info("\n" + "=" * 80)
+    logging.info("---- %s ----", stage_title)
+    logging.info("=" * 80)
+
+
+# ===================== Step 1: Load & Normalize =====================
+
+def load_and_normalize_time_series(
+    dataset_name: str,
+    split: str = "train"
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Load UCR/UEA dataset and perform z-normalization per time series.
+
+    Returns:
+        X_norm: (n_samples, n_timepoints)
+        y: labels
+    """
     log_stage(f"Loading and Normalizing Data (Dataset: {dataset_name}, Split: {split})")
     X, y = load_UCR_UEA_dataset(name=dataset_name, split=split, return_X_y=True)
-    
+
     # Extract the single column of time series from the DataFrame
     ts = X.iloc[:, 0].tolist()
     X_norm = []
-    for i, series in enumerate(ts):
-        # Convert series to float and flatten it
+    for series in ts:
         series = np.array(series, dtype=float).ravel()
-        # Compute z-normalization: (value - mean) / std
         mu = np.mean(series)
         sigma = np.std(series)
         if sigma == 0:
-            normalized = series - mu  # avoid division by zero
+            normalized = series - mu
         else:
             normalized = (series - mu) / sigma
-        X_norm.append(normalized)
+        #X_norm.append(normalized)
+        X_norm.append(series)
+
     X_norm = np.array(X_norm)
     logging.info("Normalized %d time series, each of length %d", X_norm.shape[0], X_norm.shape[1])
-    logging.debug("Example time series (first sample): %s", X_norm[0])
-    return X_norm, y
+    return X_norm, np.array(y)
 
-# ------------------------ Custom SAX Discretization (Without PAA) ------------------------
-def custom_sax_transform(data, alphabet_size=8):
+
+# ===================== SAFE: SAX + PAA + Words =====================
+
+class SAXTransformer:
     """
-    Converts each normalized time series into a symbolic representation.
-    Each time point is discretized independently using breakpoints derived from the standard normal distribution.
-    The output has the same shape as the input.
+    SAFE-style SAX transformer:
+    - PAA reduction (optional, via paa_segments)
+    - SAX discretization using N(0,1) breakpoints
+    - Sliding window words over SAX symbol sequences
     """
-    log_stage(f"Custom SAX Discretization (Alphabet Size: {alphabet_size})")
-    n_samples, n_points = data.shape
-    # Compute breakpoints for the given alphabet size using quantiles of N(0,1)
-    # Exclude -infty and +infty: we get alphabet_size - 1 breakpoints.
-    breakpoints = norm.ppf(np.linspace(0, 1, alphabet_size + 1)[1:-1])
-    logging.info("Computed breakpoints: %s", breakpoints)
-    
-    # Initialize the symbolic representation array (as integer symbols)
-    data_sax = np.empty_like(data, dtype=int)
-    for i in range(n_samples):
-        for j in range(n_points):
-            # Find the index where the normalized value fits in the breakpoints.
-            # np.searchsorted returns the insertion index such that the sequence remains sorted.
-            symbol = np.searchsorted(breakpoints, data[i, j])
-            data_sax[i, j] = symbol
-    logging.info("Custom SAX transformation complete. Shape: %s", data_sax.shape)
-    logging.debug("Example symbolic series (first sample): %s", data_sax[0])
-    return data_sax
 
-# ------------------------ Step 3: Extract Words from Symbolic Time Series ------------------------
-def extract_words(data_sax, word_length=4):
-    log_stage(f"Extracting Non-Overlapping Words (Word Length: {word_length})")
-    documents = []
-    for series in data_sax:
-        # Map numeric symbols to letters (0 -> 'a', 1 -> 'b', etc.)
-        symbols = [chr(97 + int(s)) for s in series]  # 97 is ASCII for 'a'
-        series_str = ''.join(symbols)
-        # Extract non-overlapping words by stepping with word_length
-        words = [series_str[i:i+word_length] for i in range(0, len(series_str), word_length)
-                 if len(series_str[i:i+word_length]) == word_length]
-        documents.append(' '.join(words))  # Form a document (string) of words separated by spaces
-    logging.info("Extracted words for %d documents.", len(documents))
-    logging.debug("Example document (first sample): %s", documents[0])
-    return documents
+    def __init__(self, alphabet_size: int = Config.SAX.ALPHABET_SIZE):
+        self.alphabet_size = alphabet_size
+        self.breakpoints = self._compute_breakpoints()
 
-# ------------------------ Step 4: Vectorize Documents ------------------------
-def vectorize_documents(documents, max_words=None):
-    log_stage("Vectorizing Documents")
-    tokenizer = Tokenizer(num_words=max_words, lower=True, split=' ')
-    tokenizer.fit_on_texts(documents)
-    sequences = tokenizer.texts_to_sequences(documents)
-    word_index = tokenizer.word_index
-    logging.info("Tokenizer found %d unique tokens.", len(word_index))
-    
-    logging.debug("Sequences. (first sample): %s", sequences[0])
-    first_key = next(iter(word_index))  # Get the first key safely
-    logging.debug("Word_index (first sample): %s -> %s", first_key, word_index[first_key])
-    return sequences, word_index, tokenizer
+    def _compute_breakpoints(self) -> np.ndarray:
+        """Compute SAX breakpoints using N(0,1)."""
+        # alphabet_size symbols → alphabet_size - 1 breakpoints
+        return norm.ppf(np.linspace(0, 1, self.alphabet_size + 1)[1:-1])
 
-# ------------------------ Step 5: Prepare Neural Network Input ------------------------
-def prepare_nn_input(sequences, max_length):
-    log_stage(f"Padding Sequences to Length {max_length}")
-    padded_sequences = pad_sequences(sequences, maxlen=max_length, padding='post', truncating='post')
-    logging.info("NN input shape after padding: %s", padded_sequences.shape)
-    return padded_sequences
+    def _paa(self, data: np.ndarray, paa_segments: int) -> np.ndarray:
+        """
+        Piecewise Aggregate Approximation (PAA).
 
-# ------------------------ Step 6: Build and Train Neural Network ------------------------
-def build_and_train_nn(x_train, y_train, x_val, y_val, vocab_size, input_length, num_classes, 
-                         embedding_dim=4, dropout_rate=0.1, l2_lambda=1e-4, epochs=100):
-    log_stage("Building and Training Neural Network Model")
-    model = Sequential([
-        # Embedding layer converts token indices into dense vectors
-        Embedding(input_dim=vocab_size + 1, output_dim=embedding_dim, input_length=input_length),
-        GlobalAveragePooling1D(),  # Aggregates the embeddings over the time dimension
-        Dense(32, activation='relu', kernel_regularizer=l2(l2_lambda)),
-        Dropout(dropout_rate),
-        Dense(num_classes, activation='softmax')
-    ])
-    model.compile(optimizer=Adam(), loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-    model.summary(print_fn=lambda x: logging.info(x))
-    
-    logging.info("Starting model training for %d epochs...", epochs)
-    history = model.fit(x_train, y_train, validation_data=(x_val, y_val), epochs=epochs, batch_size=32)
-    logging.info("Model training complete.")
-    return model, history
+        Args:
+            data: (n_samples, n_timepoints)
+            paa_segments: number of segments
+
+        Returns:
+            (n_samples, paa_segments)
+        """
+        n_samples, length = data.shape
+        paa = np.zeros((n_samples, paa_segments), dtype=float)
+
+        # Use proportional indexing to avoid leftover tail issues
+        for seg in range(paa_segments):
+            start = int(np.floor(seg * length / paa_segments))
+            end = int(np.floor((seg + 1) * length / paa_segments))
+            if end <= start:
+                end = min(length, start + 1)
+            paa[:, seg] = data[:, start:end].mean(axis=1)
+
+        return paa
+
+    def transform(self, data: np.ndarray, paa_segments: int | None = None) -> np.ndarray:
+        """
+        Transform normalized time series into SAX symbols using PAA.
+
+        Args:
+            data: (n_samples, n_timepoints)
+            paa_segments: optional number of PAA segments.
+                - If None: derived from Config.SAX.PAA_SEGMENTS or word length.
+
+        Returns:
+            data_sax: (n_samples, n_segments) integer symbols in [0, alphabet_size)
+        """
+        log_stage(f"SAX + PAA Discretization (Alphabet Size: {self.alphabet_size})")
+        n_samples, length = data.shape
+
+        # Decide PAA segments
+        if paa_segments is None:
+            if Config.SAX.PAA_SEGMENTS is not None:
+                paa_segments = Config.SAX.PAA_SEGMENTS
+            else:
+                # Heuristic: series_length / word_length
+                paa_segments = max(1, length // Config.SAX.WORD_LENGTH)
+
+        logging.info(f"Using {paa_segments} PAA segments for series length {length}")
+
+        # 1) PAA
+        paa = self._paa(data, paa_segments)  # (n_samples, paa_segments)
+
+        # 2) SAX discretization on PAA values
+        data_sax = np.searchsorted(self.breakpoints, paa).astype(int)
+        logging.info("SAX transformation complete. Shape: %s", data_sax.shape)
+        return data_sax
+
+    def extract_words(
+        self,
+        data_sax: np.ndarray,
+        word_length: int = Config.SAX.WORD_LENGTH,
+        sliding: bool = True
+    ) -> List[str]:
+        """
+        Extract SAFE-style words from SAX symbol sequences.
+
+        Args:
+            data_sax: (n_samples, n_segments) integer symbols
+            word_length: number of symbols per word
+            sliding: if True → sliding window (SAFE style),
+                     if False → non-overlapping chunks
+
+        Returns:
+            List of documents, each is a space-separated string of words.
+        """
+        log_stage(f"Extracting Words (Length: {word_length}, sliding={sliding})")
+        documents: List[str] = []
+
+        for series in data_sax:
+            # Convert symbols to letters (0 -> 'a', 1 -> 'b', etc.)
+            symbols = [chr(97 + int(s)) for s in series]
+            series_str = ''.join(symbols)
+
+            words: List[str] = []
+            if sliding:
+                # SAFE-style: sliding window
+                for i in range(0, len(series_str) - word_length + 1):
+                    words.append(series_str[i:i + word_length])
+            else:
+                # legacy chunking (not recommended)
+                for i in range(0, len(series_str), word_length):
+                    w = series_str[i:i + word_length]
+                    if len(w) == word_length:
+                        words.append(w)
+
+            documents.append(' '.join(words))
+
+        logging.info("Extracted words for %d documents", len(documents))
+        return documents
 
 
-def train_growingnn(x_train, y_train, x_val, y_val, labels, input_size, hidden_size, output_size, 
-                     epochs=10, generations=5, model_name="growingnn_model", is_cnn=False,
-                     batch_size=12, simulation_set_size=20, simulation_alg='montecarlo',
-                     optimizer='sgd', simulation_time=60, simulation_epochs=20,
-                     simulation_scheduler_type='progress_check',
-                     optimization_factor=0.5, stopper_factor=0.95):
+# ===================== SAFE: Bag-of-Words Representation =====================
+
+def documents_to_safe_matrix(
+    documents: List[str]
+) -> Tuple[np.ndarray, Dict[str, int]]:
     """
-    Train a GrowingNN model with proper shape handling
-    
+    Convert SAFE documents into bag-of-words frequency vectors.
+
     Args:
-        x_train: Training data
-        y_train: Training labels
-        x_val: Validation data
-        y_val: Validation labels
-        labels: List of label names
-        input_size: Size of input layer
-        hidden_size: Size of hidden layer
-        output_size: Size of output layer
-        epochs: Number of epochs to train
-        generations: Number of generations for growing
-        model_name: Name of the model
-        is_cnn: Whether to use CNN architecture
-        batch_size: Batch size for training
-        simulation_set_size: Size of simulation set
-        simulation_alg: Simulation algorithm to use ('montecarlo')
-        optimizer: Optimizer to use ('adam', 'sgd')
-        simulation_time: Time for simulation in seconds
-        simulation_epochs: Number of epochs for simulation
-        simulation_scheduler_type: Type of simulation scheduler ('progress_check' or 'constant')
+        documents: list of "word1 word2 ..." strings
+
+    Returns:
+        X: (n_samples, n_features) float32 SAFE matrix
+        vocab_index: dict word -> column index
     """
-    logging.info("Training an Adaptive Neural Network with GrowingNN")
-    logging.info(f"Original shapes - x_train: {x_train.shape}, y_train: {y_train.shape}")
-    
-    # Create save path
-    save_path = os.path.join(os.getcwd(), "growingnn_models")
-    os.makedirs(save_path, exist_ok=True)
-    
-    # 1. Prepare input data - transpose to (features, samples)
-    x_train = x_train.T
-    x_val = x_val.T
-    
-    # 2. Prepare labels - ensure they are integers
+    log_stage("Building SAFE Bag-of-Words Matrix")
+
+    # Build vocabulary
+    vocab_set = set()
+    for doc in documents:
+        vocab_set.update(doc.split())
+
+    vocab = sorted(vocab_set)
+    vocab_index = {w: i for i, w in enumerate(vocab)}
+    logging.info("SAFE vocabulary size: %d", len(vocab))
+
+    n_samples = len(documents)
+    n_features = len(vocab)
+    X = np.zeros((n_samples, n_features), dtype=np.float32)
+
+    for i, doc in enumerate(documents):
+        if not doc:
+            continue
+        for word in doc.split():
+            idx = vocab_index[word]
+            X[i, idx] += 1.0   # frequency; you could also use binary = 1.0
+
+    logging.info("SAFE feature matrix shape: %s", X.shape)
+    return X, vocab_index
+
+
+# ===================== GrowingNN Wrapper =====================
+
+def train_growingnn(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_val: np.ndarray,
+    y_val: np.ndarray,
+    labels: List[int],
+    input_size: int,
+    hidden_size: int,
+    output_size: int,
+    input_shape: tuple,
+    kernel_size: int,
+    epochs: int = Config.GrowingNN.EPOCHS,
+    generations: int = Config.GrowingNN.GENERATIONS,
+    model_name: str = "growingnn_model",
+    batch_size: int = Config.GrowingNN.BATCH_SIZE,
+    simulation_set_size: int = Config.GrowingNN.SIMULATION_SET_SIZE,
+    simulation_alg: str = Config.GrowingNN.SIMULATION_ALG,
+    optimizer: str = Config.GrowingNN.OPTIMIZER,
+    simulation_time: int = Config.GrowingNN.SIMULATION_TIME,
+    simulation_epochs: int = Config.GrowingNN.SIMULATION_EPOCHS,
+    simulation_scheduler_type: str = Config.GrowingNN.SIMULATION_SCHEDULER_TYPE,
+    optimization_factor: float = Config.GrowingNN.OPTIMIZATION_FACTOR,
+    stopper_factor: float = Config.GrowingNN.STOPPER_TARGET_ACCURACY,
+    learning_rate: float = Config.GrowingNN.LEARNING_RATE,
+    activation_fun_name = 'Sigmoid'
+) -> Dict[str, float]:
+    """
+    Train a GrowingNN model on SAFE vectors.
+
+    NOTE: GrowingNN expects input shape (features, samples),
+    so we transpose the SAFE matrix before passing it.
+    """
+    logging.info("Training GrowingNN with SAFE representation")
+    logging.info(f"Original x_train shape (samples, features): {x_train.shape}")
+    logging.info(f"Original x_val shape (samples, features): {x_val.shape}")
+
+    # Ensure proper dtypes
+    x_train = x_train.astype(np.float32)
+    x_val = x_val.astype(np.float32)
     y_train = y_train.astype(int)
     y_val = y_val.astype(int)
-    
-    logging.info(f"Prepared shapes:")
-    logging.info(f"- x_train: {x_train.shape}")
-    logging.info(f"- y_train: {y_train.shape}")
-    logging.info(f"- x_val: {x_val.shape}")
-    logging.info(f"- y_val: {y_val.shape}")
-    
+
+    # GrowingNN expects (features, samples)
+    #Possible bug in GrowingNN
+    if input_shape is None:
+        x_train_gnn = x_train.T   # (features, samples)
+        x_val_gnn = x_val.T       # (features, samples)
+    else:
+        x_train_gnn = x_train   # (features, samples)
+        x_val_gnn = x_val       # (features, samples)
+
+
+    logging.info(f"Transposed x_train for GrowingNN: {x_train_gnn.shape}")
+    logging.info(f"Transposed x_val for GrowingNN: {x_val_gnn.shape}")
+
     # Map simulation algorithm string to growingnn algorithm
     simulation_alg_map = {
-        'montecarlo': gnn.montecarlo_alg,
-        'greedy': gnn.greedy_alg,
-        'random': gnn.random_alg
+        "montecarlo": gnn.montecarlo_alg,
+        "greedy": gnn.greedy_alg,
+        "random": gnn.random_alg,
     }
-    
+    simulation_alg_obj = simulation_alg_map.get(simulation_alg.lower(), gnn.montecarlo_alg)
+
     # Map simulation scheduler type string to growingnn scheduler type
     scheduler_type_map = {
-        'progress_check': gnn.SimulationScheduler.PROGRESS_CHECK,
-        'constant': gnn.SimulationScheduler.CONSTANT
+        "progress_check": gnn.SimulationScheduler.PROGRESS_CHECK,
+        "constant": gnn.SimulationScheduler.CONSTANT,
     }
-    
-    # Get the appropriate simulation algorithm
-    simulation_alg_obj = simulation_alg_map.get(simulation_alg.lower(), gnn.montecarlo_alg)
-    
-    # Get the appropriate scheduler type
-    scheduler_type = scheduler_type_map.get(simulation_scheduler_type.lower(), gnn.SimulationScheduler.PROGRESS_CHECK)
-    
-    # Create optimizer based on string parameter
-    if optimizer.lower() == 'adam':
+    scheduler_type = scheduler_type_map.get(
+        simulation_scheduler_type.lower(),
+        gnn.SimulationScheduler.PROGRESS_CHECK,
+    )
+
+    # Optimizer
+    if optimizer.lower() == "adam":
         optimizer_obj = gnn.AdamOptimizer()
     else:
         optimizer_obj = gnn.SGDOptimizer()
-    
+
     logging.info(f"Using optimizer: {optimizer}")
     logging.info(f"Using simulation algorithm: {simulation_alg}")
-    logging.info(f"Simulation time: {simulation_time}, Simulation epochs: {simulation_epochs}")
+    logging.info(f"Simulation time: {simulation_time}, epochs: {simulation_epochs}")
     logging.info(f"Simulation scheduler type: {simulation_scheduler_type}")
-    
+    logging.info(f"Optimization factor (Simulation_score weight_countW): {optimization_factor}")
+    logging.info(f"AccuracyStopper target: {stopper_factor}")
+
+    os.makedirs("./model_output/", exist_ok=True)
+
     try:
         trained_model = gnn.trainer.train(
             path="./model_output/",
-            x_train=x_train, 
-            y_train=y_train,    
-            x_test=x_val, 
-            y_test=y_val,          
-            labels=list(range(output_size)),                        
-            input_size=x_train.shape[0],                
-            hidden_size=hidden_size,              
-            output_size=output_size,              
-            model_name=model_name,                
-            epochs=epochs, 
-            generations=generations, 
-            input_shape=None,             
-            kernel_size=None,   
-            deepth=2,  
-            batch_size=batch_size, 
-            simulation_set_size=simulation_set_size, 
-            simulation_alg=simulation_alg_obj, 
-            sim_set_generator=gnn.create_simulation_set_SAMLE,
-            simulation_scheduler=gnn.SimulationScheduler(
-                scheduler_type, 
-                simulation_time=simulation_time, 
-                simulation_epochs=simulation_epochs
-            ),
-            lr_scheduler=gnn.LearningRateScheduler(
-                gnn.LearningRateScheduler.PROGRESIVE, 
-                0.03, 0.8
-            ),
-            loss_function=gnn.Loss.multiclass_cross_entropy,
-            optimizer=optimizer_obj,
-            input_paths=1,
-            simulation_score=gnn.Simulation_score(weight_countW=optimization_factor),         # NEW
-            stopper=gnn.AccuracyStopper(target_accuracy=stopper_factor)                  # NEW
-        )
-
-        logging.info("GrowingNN model training complete")
-        
-        # Evaluate the model
-        accuracy = trained_model.evaluate(x_val, y_val)
-        params = trained_model.get_parametr_count()
-        logging.info(f"GrowingNN Validation Accuracy: {accuracy:.4f}")
-        return {'accuracy': accuracy, 'params': params}
-        
-    except Exception as e:
-        logging.error(f"GrowingNN training failed: {str(e)}")
-        raise
-
-def train_time_series_classifier(
-    dataset_name: str = 'ArrowHead',
-    use_growing_nn: bool = False,
-    word_length: int = Config.SAX.WORD_LENGTH,
-    embedding_dim: int = Config.NeuralNetwork.EMBEDDING_DIM,
-    epochs: int = Config.NeuralNetwork.EPOCHS,
-    generations: int = 5
-) -> Dict[str, float]:
-    """Train a time series classifier using either standard NN or GrowingNN.
-    
-    Args:
-        dataset_name: Name of the UCR/UEA dataset to use
-        use_growing_nn: Whether to use GrowingNN (True) or standard NN (False)
-        word_length: Length of words for SAX transformation
-        embedding_dim: Dimension of word embeddings (for standard NN)
-        epochs: Number of training epochs
-        generations: Number of generations for GrowingNN
-
-    Returns:
-        Dictionary containing training metrics
-    """
-    # Stage 1: Load and normalize data
-    X_train_raw, y_train = load_and_normalize_time_series(dataset_name, split='train')
-    X_test_raw, y_test = load_and_normalize_time_series(dataset_name, split='test')
-    
-    # Combine data for corpus building
-    X_all = np.concatenate((X_train_raw, X_test_raw), axis=0)
-    y_all = np.concatenate((y_train, y_test), axis=0)
-    logging.info(f"Combined dataset shape: {X_all.shape}")
-    
-    # Stage 2: SAX transformation and word extraction
-    sax = SAXTransformer()
-    data_sax = sax.transform(X_all)
-    documents = sax.extract_words(data_sax, word_length=word_length)
-    
-    # Stage 3: Vectorize documents
-    tokenizer = Tokenizer(lower=True, split=' ')
-    tokenizer.fit_on_texts(documents)
-    sequences = tokenizer.texts_to_sequences(documents)
-    word_index = tokenizer.word_index
-    
-    # Prepare neural network input
-    max_seq_length = max(len(seq) for seq in sequences)
-    x_data = pad_sequences(sequences, maxlen=max_seq_length, padding='post', truncating='post')
-    
-    # Encode labels
-    label_encoder = LabelEncoder()
-    y_data = label_encoder.fit_transform(y_all)
-    num_classes = len(np.unique(y_data))
-    
-    # Split data
-    x_train, x_val, y_train, y_val = train_test_split(
-        x_data, y_data,
-        test_size=Config.Training.VALIDATION_SPLIT,
-        random_state=Config.Training.RANDOM_SEED
-    )
-    
-    logging.info(f"Training data shape: x->{x_train.shape} y->{y_train.shape}")
-    logging.info(f"Validation data shape: x->{x_val.shape} y->{y_val.shape}")
-    
-    if use_growing_nn:
-        # Stage 7: Train Using GrowingNN first
-        try:
-            # Prepare data for GrowingNN
-            input_size = x_train.shape[1]  # Number of features
-            hidden_size = input_size  # Use same size as input
-            output_size = num_classes  # Number of classes
-            
-            logging.info(f"GrowingNN parameters:")
-            logging.info(f"- Input size: {input_size}")
-            logging.info(f"- Hidden size: {hidden_size}")
-            logging.info(f"- Output size: {output_size}")
-            
-            # Train GrowingNN model
-            result = train_growingnn(
-                x_train=x_train,
-                y_train=y_train,
-                x_val=x_val,
-                y_val=y_val,
-                labels=list(label_encoder.classes_),
-                input_size=input_size,
-                hidden_size=hidden_size,
-                output_size=output_size,
-                epochs=epochs,
-                generations=generations,
-                model_name=f"growingnn_{dataset_name}",
-                is_cnn=False
-            )
-            
-            # Check if GrowingNN training was successful
-            if 'accuracy' not in result or result['accuracy'] is None:
-                error_msg = "GrowingNN training failed: No accuracy returned"
-                logging.error(error_msg)
-                raise Exception(error_msg)
-                
-            return result
-            
-        except Exception as e:
-            error_msg = f"GrowingNN training failed: {str(e)}"
-            logging.error(error_msg)
-            raise Exception(error_msg)
-    else:
-        # Train standard neural network
-        classifier = StandardNNClassifier(
-            vocab_size=len(word_index),
-            input_length=max_seq_length,
-            num_classes=num_classes,
-            embedding_dim=embedding_dim
-        )
-        history = classifier.fit(x_train, y_train, validation_data=(x_val, y_val))
-        metrics = classifier.evaluate(x_val, y_val)
-        return metrics
-
-class SAXTransformer:
-    """Handles the SAX transformation and word extraction process."""
-    
-    def __init__(self, alphabet_size: int = Config.SAX.ALPHABET_SIZE):
-        """Initialize the SAX transformer.
-        
-        Args:
-            alphabet_size: Number of symbols in the SAX alphabet
-        """
-        self.alphabet_size = alphabet_size
-        self.breakpoints = self._compute_breakpoints()
-        
-    def _compute_breakpoints(self) -> np.ndarray:
-        """Compute SAX breakpoints using N(0,1) distribution."""
-        return norm.ppf(np.linspace(0, 1, self.alphabet_size + 1)[1:-1])
-    
-    def transform(self, data: np.ndarray) -> np.ndarray:
-        """Transform normalized time series into symbolic representation.
-        
-        Args:
-            data: Normalized time series data of shape (n_samples, n_timepoints)
-            
-        Returns:
-            Symbolic representation of the same shape as input
-        """
-        log_stage(f"SAX Discretization (Alphabet Size: {self.alphabet_size})")
-        n_samples, n_points = data.shape
-        data_sax = np.empty_like(data, dtype=int)
-        
-        for i in range(n_samples):
-            data_sax[i] = np.searchsorted(self.breakpoints, data[i])
-            
-        logging.info(f"SAX transformation complete. Shape: {data_sax.shape}")
-        return data_sax
-    
-    def extract_words(self, data_sax: np.ndarray, word_length: int = Config.SAX.WORD_LENGTH) -> List[str]:
-        """Extract words from symbolic representation.
-        
-        Args:
-            data_sax: Symbolic representation of time series
-            word_length: Length of each word
-            
-        Returns:
-            List of documents, where each document is a space-separated string of words
-        """
-        log_stage(f"Extracting Words (Length: {word_length})")
-        documents = []
-        
-        for series in data_sax:
-            # Convert symbols to letters (0 -> 'a', 1 -> 'b', etc.)
-            symbols = [chr(97 + s) for s in series]
-            series_str = ''.join(symbols)
-            
-            # Extract non-overlapping words
-            words = [
-                series_str[i:i+word_length] 
-                for i in range(0, len(series_str), word_length)
-                if len(series_str[i:i+word_length]) == word_length
-            ]
-            documents.append(' '.join(words))
-            
-        logging.info(f"Extracted words for {len(documents)} documents")
-        return documents
-
-class BaseTimeSeriesClassifier:
-    """Base class for time series classifiers."""
-    
-    def __init__(self):
-        self.model = None
-        self.label_encoder = LabelEncoder()
-    
-    def fit(self, X: np.ndarray, y: np.ndarray):
-        """Train the model."""
-        raise NotImplementedError
-    
-    def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict[str, float]:
-        """Evaluate the model."""
-        raise NotImplementedError
-
-class StandardNNClassifier(BaseTimeSeriesClassifier):
-    """Standard neural network classifier using word embeddings."""
-    
-    def __init__(self, 
-                 vocab_size: int,
-                 input_length: int,
-                 num_classes: int,
-                 embedding_dim: int = Config.NeuralNetwork.EMBEDDING_DIM):
-        super().__init__()
-        self.vocab_size = vocab_size
-        self.input_length = input_length
-        self.num_classes = num_classes
-        self.embedding_dim = embedding_dim
-        self._build_model()
-    
-    def _build_model(self):
-        """Build the neural network architecture."""
-        self.model = Sequential([
-            Embedding(
-                input_dim=self.vocab_size + 1,
-                output_dim=self.embedding_dim,
-                input_length=self.input_length
-            ),
-            GlobalAveragePooling1D(),
-            Dense(
-                Config.NeuralNetwork.HIDDEN_UNITS,
-                activation='relu',
-                kernel_regularizer=l2(Config.NeuralNetwork.L2_LAMBDA)
-            ),
-            Dropout(Config.NeuralNetwork.DROPOUT_RATE),
-            Dense(self.num_classes, activation='softmax')
-        ])
-        self.model.compile(
-            optimizer=Adam(),
-            loss='sparse_categorical_crossentropy',
-            metrics=['accuracy']
-        )
-    
-    def fit(self, X: np.ndarray, y: np.ndarray, validation_data=None):
-        """Train the model.
-        
-        Args:
-            X: Input sequences
-            y: Target labels
-            validation_data: Tuple of (X_val, y_val) for validation
-        """
-        history = self.model.fit(
-            X, y,
-            validation_data=validation_data,
-            epochs=Config.NeuralNetwork.EPOCHS,
-            batch_size=Config.NeuralNetwork.BATCH_SIZE
-        )
-        return history
-    
-    def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict[str, float]:
-        """Evaluate the model.
-        
-        Args:
-            X: Input sequences
-            y: Target labels
-            
-        Returns:
-            Dictionary containing loss and accuracy metrics
-        """
-        loss, accuracy = self.model.evaluate(X, y, verbose=0)
-        return {
-            'loss': loss,
-            'accuracy': accuracy
-        }
-
-class GrowingNNClassifier(BaseTimeSeriesClassifier):
-    """Classifier using the GrowingNN framework."""
-    
-    def __init__(self, input_size: int, hidden_size: int, output_size: int):
-        super().__init__()
-        self.input_size = input_size
-        self.hidden_size = hidden_size
-        self.output_size = output_size
-        
-    def fit(self, X: np.ndarray, y: np.ndarray, validation_data=None, generations: int = 5):
-        """Train the GrowingNN model.
-        
-        Args:
-            X: Input data
-            y: Target labels
-            validation_data: Tuple of (X_val, y_val) for validation
-            generations: Number of generations for growing
-        """
-        X_val, y_val = validation_data if validation_data else (None, None)
-        
-        # Ensure data is in the correct shape
-        X = X.reshape(X.shape[0], -1) if len(X.shape) != 2 else X
-        if X_val is not None:
-            X_val = X_val.reshape(X_val.shape[0], -1) if len(X_val.shape) != 2 else X_val
-        
-        self.model = gnn.trainer.train(
-            path="./model_output/",
-            x_train=X,
-            y_train=y,
-            x_test=X_val,
+            x_train=x_train_gnn,
+            y_train=y_train,
+            x_test=x_val_gnn,
             y_test=y_val,
-            labels=list(range(self.output_size)),
-            input_size=self.input_size,
-            hidden_size=self.hidden_size,
-            output_size=self.output_size,
-            epochs=Config.NeuralNetwork.EPOCHS,
+            labels=list(range(output_size)),
+            input_size=x_train_gnn.shape[0],
+            hidden_size=hidden_size,
+            output_size=output_size,
+            model_name=model_name,
+            epochs=epochs,
             generations=generations,
-            batch_size=Config.GrowingNN.BATCH_SIZE,
-            simulation_set_size=Config.GrowingNN.SIMULATION_SET_SIZE,
-            simulation_alg=gnn.montecarlo_alg,
+            input_shape=input_shape,
+            kernel_size=kernel_size,
+            deepth=2,
+            batch_size=batch_size,
+            simulation_set_size=simulation_set_size,
+            simulation_alg=simulation_alg_obj,
             sim_set_generator=gnn.create_simulation_set_SAMLE,
             simulation_scheduler=gnn.SimulationScheduler(
-                gnn.SimulationScheduler.PROGRESS_CHECK,
-                simulation_time=Config.GrowingNN.SIMULATION_TIME,
-                simulation_epochs=Config.GrowingNN.SIMULATION_EPOCHS
+                scheduler_type,
+                simulation_time=simulation_time,
+                simulation_epochs=simulation_epochs,
             ),
             lr_scheduler=gnn.LearningRateScheduler(
                 gnn.LearningRateScheduler.PROGRESIVE,
                 Config.GrowingNN.LEARNING_RATE,
-                Config.GrowingNN.LR_DECAY
+                Config.GrowingNN.LR_DECAY,
             ),
             loss_function=gnn.Loss.multiclass_cross_entropy,
-            optimizer=gnn.optimizers.SGDOptimizer()
+            optimizer=optimizer_obj,
+            input_paths=1,
+            simulation_score=gnn.Simulation_score(
+                weight_countW=optimization_factor
+            ),
+            stopper=gnn.AccuracyStopper(target_accuracy=stopper_factor),
+            activation_fun=gnn.Activations.getByName(activation_fun_name)
         )
-        return self.model
-    
-    def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict[str, float]:
-        """Evaluate the GrowingNN model.
-        
-        Args:
-            X: Input data
-            y: Target labels
-            
-        Returns:
-            Dictionary containing accuracy metric
-        """
-        X = X.reshape(X.shape[0], -1) if len(X.shape) != 2 else X
-        accuracy = self.model.evaluate(X, y)
-        return {'accuracy': accuracy}
+
+        logging.info("GrowingNN model training complete")
+
+        # Evaluate the model on validation SAFE vectors
+        accuracy_test = trained_model.evaluate(x_val_gnn, y_val)
+        accuracy_train = trained_model.evaluate(x_train_gnn, y_train)
+        params = trained_model.get_parametr_count()
+        logging.info(f"GrowingNN Validation Accuracy: {accuracy_test:.4f} Train Accuracy: {accuracy_train:.4f}")
+
+        return {"accuracy_test": float(accuracy_test), "accuracy_train": float(accuracy_train), "params": float(params)}
+
+    except Exception as e:
+        logging.error(f"GrowingNN training failed: {str(e)}")
+        raise
+
+
+# ===================== High-Level API =====================
+
+def train_time_series_classifier(
+    dataset_name: str = "ArrowHead",
+    word_length: int = Config.SAX.WORD_LENGTH,
+    alphabet_size: int = Config.SAX.ALPHABET_SIZE,
+    epochs: int = Config.GrowingNN.EPOCHS,
+    generations: int = Config.GrowingNN.GENERATIONS,
+) -> Dict[str, float]:
+    """
+    High-level SAFE + GrowingNN training for a single UCR dataset.
+
+    Steps:
+        1. Load & normalize train/test
+        2. Concatenate into a corpus
+        3. SAFE (PAA + SAX + sliding words)
+        4. SAFE bag-of-words vectors
+        5. Train/val split
+        6. GrowingNN training
+    """
+    log_stage(f"Training SAFE + GrowingNN classifier on {dataset_name}")
+
+    # 1) Load and normalize
+    X_train_raw, y_train = load_and_normalize_time_series(dataset_name, split="train")
+    X_test_raw, y_test = load_and_normalize_time_series(dataset_name, split="test")
+
+    X_all = np.concatenate([X_train_raw, X_test_raw], axis=0)
+    y_all = np.concatenate([y_train, y_test], axis=0)
+
+    logging.info(f"Combined dataset shape: {X_all.shape}")
+
+    # 2) SAFE: SAX + PAA + words
+    paa_segments = max(1, X_train_raw.shape[1] // word_length)
+    sax = SAXTransformer(alphabet_size=alphabet_size)
+    data_sax = sax.transform(X_all, paa_segments=paa_segments)
+    documents = sax.extract_words(data_sax, word_length=word_length, sliding=True)
+
+    # 3) SAFE bag-of-words matrix
+    X_safe, vocab_index = documents_to_safe_matrix(documents)
+
+    # 4) Encode labels
+    label_encoder = LabelEncoder()
+    y_encoded = label_encoder.fit_transform(y_all)
+    num_classes = len(np.unique(y_encoded))
+
+    # 5) Train/validation split
+    x_train, x_val, y_train_enc, y_val_enc = train_test_split(
+        X_safe,
+        y_encoded,
+        test_size=Config.Training.VALIDATION_SPLIT,
+        random_state=Config.Training.RANDOM_SEED,
+        stratify=y_encoded,
+    )
+
+    logging.info(f"Training SAFE matrix shape: {x_train.shape}")
+    logging.info(f"Validation SAFE matrix shape: {x_val.shape}")
+
+    # 6) GrowingNN parameters
+    input_size = x_train.shape[1]
+    hidden_size = max(
+        1, int(Config.GrowingNN.HIDDEN_UNITS_FACTOR * input_size)
+    )
+    output_size = num_classes
+
+    logging.info("GrowingNN dimensions:")
+    logging.info(f"- Input size:  {input_size}")
+    logging.info(f"- Hidden size: {hidden_size}")
+    logging.info(f"- Output size: {output_size}")
+
+    result = train_growingnn(
+        x_train=x_train,
+        y_train=y_train_enc,
+        x_val=x_val,
+        y_val=y_val_enc,
+        labels=list(range(output_size)),
+        input_size=input_size,
+        hidden_size=hidden_size,
+        output_size=output_size,
+        epochs=epochs,
+        generations=generations,
+        model_name=f"growingnn_SAFE_{dataset_name}",
+    )
+
+    return result
+
+def one_hot(Y, Y_max = 0):
+    #This is used to og around the bug in growigNN
+    Y_max = int(max(Y_max, Y.max() + 1))
+    one_hot_Y = np.zeros((Y.size, Y_max))
+    one_hot_Y[np.arange(Y.size), Y] = 1
+    one_hot_Y = one_hot_Y.T
+    return one_hot_Y
+# ===================== Script entrypoint =====================
+
+if __name__ == "__main__":
+    try:
+        dataset = "ArrowHead"  # change to any UCR dataset name
+        metrics = train_time_series_classifier(dataset_name=dataset)
+        print(f"\n=== SAFE + GrowingNN results for {dataset} ===")
+        print(f"Accuracy: {metrics['accuracy']:.4f}")
+        print(f"Params:   {metrics['params']:.0f}")
+    except Exception as e:
+        print(f"Error: {str(e)}")
+        import traceback
+        traceback.print_exc()

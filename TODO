@@ -1,0 +1,281 @@
+1. Analyse the code base how embeddings works
+2. Make it parameterized what way is used to create those embeddings, use some good patterns like strategy 
+3. Add new parameters to the: 
+PARAMETER_GRID = {
+    'SAFE_word_length': ['X'],
+    'SAFE_ALPHABET_SIZE': ['X'],
+    'SAFE_embedding_dim': ['X'],
+    'SAFE_embedding_epochs': [100],
+    'SAFE_fit_mode': ['train_and_test'],
+In script that runs the expeimrnt: growingnn_parameter_analysis_6_1.py that will run the expeirments with the old way
+so wordToVec and new ways for example 'SAFE_embedding_method': ['word2Vec', '...', '...]
+4. AnLYASED OTHER APRAMETERS FOR EXMPALE DIM AND EPOCHS maybe other way of ahdnling this require longer epoch time for example
+5. Anlayse if that will be easilly added to the results 
+6. Analyse what methods to add and consider the following list:
+
+
+
+
+Alternatives to Word2Vec for a SAFE-Style Time Series Embedding Pre-Step
+SAFE-style embedding, summarized against your current transformer
+The SAFE paper you referenced (“Time-series classification with SAFE”) is explicitly a dictionary-based time-series classification approach that:
+
+converts numeric time series into a symbolic representation using SAX,
+partitions that symbolic sequence into “words”, and
+trains a neural classifier whose “core” is an embedding layer operating over those words. 
+Your SafeTransformer implements the same representation idea (steps 1–2) and then trains Word2Vec as a separate pretraining step (your step 4), so you can reuse the produced embeddings later in another model. Conceptually, this aligns with SAFE’s observation that once a time series is converted into a word sequence, context-based embedding learning can capture meaningful relationships between recurring symbolic patterns. 
+
+One important detail: “SAX” in the time-series literature is usually described as z-normalization + PAA (Piecewise Aggregate Approximation) + discretization. The saxpy project (which you’re already using pieces of) documents both “simple conversion” and (commonly-used) PAA-before-SAX pipelines. 
+
+Your current _series_to_symbols() discretizes each normalized point directly; that can be perfectly valid as a symbolization scheme, but it is slightly different from the canonical “PAA then discretize” SAX workflow shown in saxpy docs. 
+
+Why look beyond Word2Vec in this setup
+Word2Vec is a strong baseline, but in a SAFE-style “SAX words” corpus, you often run into a few practical issues:
+
+A key issue is rare or unseen words. In your pipeline, a new SAX-word at inference time becomes a zero vector (your else: np.zeros(self.embedding_dim) path), which can be brittle in noisy settings or if you change hyperparameters (alphabet size, word length) and create a more fragmented vocabulary. In contrast, FastText can return vectors for out-of-vocabulary tokens by using character n-grams. 
+
+Another issue is that classic Word2Vec gives you a static embedding per token: the token “abccba” always maps to the same vector, regardless of its neighbors. If your downstream model is not very sequence-aware (for example, if you later only pool/average), you may lose information about how a “pattern-word” behaves under different contexts. Transformer-style language models (BERT-like) were explicitly designed to learn context-dependent representations by conditioning on both left and right context during masked-token pretraining. 
+
+Finally, it is often useful to have either:
+
+a token embedding (like Word2Vec, but better suited to your vocabulary characteristics), or
+a sequence embedding (one vector per time series) that you can feed directly into a classifier/regressor.
+Doc2Vec is a classic option to learn document/sequence vectors directly, and Gensim exposes this cleanly via Doc2Vec + TaggedDocument. 
+
+Drop-in embedding models on SAX words that can replace Word2Vec
+This section focuses on options that keep your current “SAX → words” corpus intact and only replace the embedding learner.
+
+FastText
+FastText (Bojanowski et al.) extends the Word2Vec idea by incorporating subword (character n-gram) information, and Gensim’s FastText explicitly supports obtaining vectors for out-of-vocabulary words. 
+
+In a SAFE-style pipeline, this is especially attractive because your “words” are short symbolic strings where character n-grams can capture partial motifs (e.g., “ab”, “bcc”, “ccba”).
+
+Practical upside relative to your code: for unseen SAX words at inference time, FastText can still produce an embedding (instead of zeros), as long as some of the word’s character n-grams were seen in training. 
+
+GloVe and related co-occurrence factorization (including PPMI + SVD)
+GloVe is an unsupervised word embedding method trained from global word-word co-occurrence statistics rather than only local prediction. 
+
+However, many teams implementing “count-based embeddings” in practice prefer a simple, robust pipeline:
+
+build a word–context co-occurrence matrix on your corpus,
+compute a PMI/PPMI (often “shifted PPMI”),
+then reduce dimension via truncated SVD.
+This is not just folklore: Levy & Goldberg show that Skip-gram with negative sampling (the common Word2Vec variant) can be interpreted as implicitly factorizing a shifted PMI matrix, and they discuss SVD over shifted PPMI as an alternative spectral algorithm. 
+
+In Python, truncated SVD is readily available as sklearn.decomposition.TruncatedSVD. 
+
+Why this works well for SAFE-style tokens: with alphabet sizes like 4–10 and word lengths like 4–10, your vocabulary is usually not enormous (upper bound is alphabet_size**word_length), which makes co-occurrence matrices feasible—often much more stable than neural training on smaller corpora.
+
+Doc2Vec
+Doc2Vec (Paragraph Vector) learns a vector per document (here: per time series / per word-sequence) and optionally also word vectors; Gensim documents both how to train it and how to infer a vector for a new document using infer_vector. 
+
+This is the simplest way to produce a fixed-size embedding for each time series without needing a downstream pooling strategy (mean/max over token embeddings). If your later algorithm wants a 2D (n_samples, dim) input, Doc2Vec is often a clean swap.
+
+A small Transformer language model trained on your SAX corpus
+If you want your “embedding pre-step” to capture contextual semantics of symbolic patterns, you can treat your SAX words as tokens and train a BERT-like masked language model (MLM) from scratch on your corpus.
+
+BERT is described in Hugging Face docs as a bidirectional transformer pretrained on unlabeled text to predict masked tokens (and also “next sentence” in the original formulation). 
+
+For MLM training, Hugging Face provides DataCollatorForLanguageModeling, which applies dynamic padding and random masking for each batch. 
+
+This approach has a higher compute cost than Word2Vec/FastText, but in a SAFE setting your vocabulary can be small and sequences are often regular-length, so a small transformer (few layers, few heads) can be quite manageable.
+
+Time-series-native embedding pretraining that can replace the SAX+Word2Vec stage entirely
+If you are open to using a time-series representation learner (still a “pre-step”, trained on your data, then frozen), there is a large body of work in self-supervised time-series embedding. A recent review explicitly categorizes deep learning-based embeddings like autoencoders and contrastive methods among common families of time-series embeddings. 
+
+Three practical options that map well to your “train encoder → reuse embeddings later” requirement:
+
+TS2Vec (contrastive, yields timestamp-level or series-level embeddings)
+TS2Vec is presented as a universal framework that performs hierarchical contrastive learning over augmented context views, producing robust representations for each timestamp; subsequence representations can be obtained by aggregation. 
+
+Crucially for engineering: the authors’ repository shows a direct API where you fit() a model on your data and then encode() to obtain either:
+
+timestamp-level representations n_instances × n_timestamps × output_dims, or
+instance-level representations n_instances × output_dims when using encoding_window='full_series'. 
+This is almost exactly your desired workflow: pretrain once, then embed any dataset split later.
+
+Temporal Neighborhood Coding (TNC)
+TNC is described as a self-supervised framework for learning representations for non-stationary time series via a debiased contrastive objective that distinguishes “neighborhood” segments from non-neighbors. 
+
+Its official repo provides a CLI training entry point (python -m tnc.tnc --data ... --train) and downstream evaluation scripts. 
+
+Unsupervised triplet-loss CNN embeddings (Franceschi et al., NeurIPS 2019)
+Franceschi et al. propose an unsupervised method for universal time-series embeddings using an encoder based on causal dilated convolutions and a triplet loss with time-based negative sampling, yielding fixed-length vector representations for variable-length multivariate time series. 
+
+This family is attractive when you want a fast convolutional encoder (often efficient at inference) and a clear “train encoder once” story.
+
+Concrete Python recipes and exact functions to use instead of your current Word2Vec step
+Below is an actionable “swap list” focused on what to import, what class/function to call, and what you get out. The first four options are the closest replacements for your current _word_embeddings() on SAX words; the last two are time-series-native alternatives.
+
+Quick selection guide
+If you want the smallest changes to your code and better robustness to unseen SAX words, start with FastText. 
+
+If you want deterministic/stable embeddings and your vocab is not huge, try PPMI/SVD (count-based). 
+
+If you want one vector per time series without extra pooling, try Doc2Vec. 
+
+If you want context-aware embeddings, try a small BERT-style MLM. 
+
+If you want to drop symbolic words entirely and embed raw series, try TS2Vec. 
+
+Concrete swap table
+Option	Python library	Train call (in your fit)	Transform call (in your transform)	Output you’ll produce
+FastText token embeddings	gensim	gensim.models.FastText(...) 
+model.wv[token] (OOV supported) 
+Same as now: (n_series, n_words, dim)
+Doc2Vec sequence embeddings	gensim	gensim.models.Doc2Vec(TaggedDocument(...)) 
+model.infer_vector(words) 
+(n_series, dim) (optionally expand to 3D)
+PPMI/SVD embeddings	scikit-learn (+ scipy)	build co-occurrence → PPMI → TruncatedSVD(n_components=dim) 
+svd.transform(ppmi_matrix) (or reuse learned word vectors) 
+Word embedding matrix (vocab, dim) and then (n_series, n_words, dim)
+Small Transformer MLM	transformers + tokenizers	BertForMaskedLM(config) + Trainer + DataCollatorForLanguageModeling 
+AutoModel(...)(input_ids) → last_hidden_state	Contextual (n_series, n_words, dim)
+TS2Vec (raw time series)	Official repo (PyTorch)	TS2Vec(...).fit(train_data) 
+model.encode(X, encoding_window='full_series') 
+(n_series, dim) or (n_series, T, dim)
+TNC (raw time series)	Official repo (PyTorch)	python -m tnc.tnc --data ... --train 
+use their encoder in eval scripts	Usually (n_series, dim) (depends on implementation)
+
+Code-level examples to replace your _word_embeddings method
+FastText drop-in replacement (closest to your current code)
+FastText in Gensim is designed to learn subword vectors and can produce vectors for OOV tokens. 
+
+python
+Copy
+from gensim.models import FastText
+
+def _word_embeddings_fasttext(self, all_word_sequences, retrain_embedding=True):
+    if retrain_embedding:
+        self.model = FastText(
+            sentences=all_word_sequences,
+            vector_size=self.embedding_dim,
+            window=5,
+            min_count=1,
+            epochs=self.embedding_epochs,
+            sg=1,
+            seed=42,
+            # For SAX-words, char n-grams are meaningful; defaults are min_n=3, max_n=6
+        )
+
+    embedded_sequences = []
+    for words in all_word_sequences:
+        seq_embeddings = []
+        for w in words:
+            # FastText can return vectors for OOV words via subword n-grams
+            seq_embeddings.append(self.model.wv[w])
+        embedded_sequences.append(seq_embeddings)
+
+    result = np.array(embedded_sequences)
+    if retrain_embedding:
+        self._fit_normalize(result)
+    return self._normalize(result)
+Doc2Vec to get one embedding per time series
+Gensim’s Doc2Vec uses TaggedDocument for training and supports infer_vector() for new documents. 
+
+python
+Copy
+from gensim.models.doc2vec import Doc2Vec, TaggedDocument
+
+def fit_doc2vec(self, all_word_sequences):
+    documents = [TaggedDocument(words=seq, tags=[str(i)]) 
+                 for i, seq in enumerate(all_word_sequences)]
+    self.model = Doc2Vec(
+        documents=documents,
+        vector_size=self.embedding_dim,
+        window=5,
+        min_count=1,
+        epochs=self.embedding_epochs,
+        dm=1,   # PV-DM; dm=0 for PV-DBOW
+        seed=42
+    )
+
+def transform_doc2vec(self, all_word_sequences):
+    # returns (n_series, embedding_dim)
+    X_vec = np.vstack([self.model.infer_vector(seq) for seq in all_word_sequences])
+    # optionally reuse your normalization scheme
+    return X_vec
+Doc2Vec also stores learned document vectors for the training tags (in model.dv[...]). 
+
+PPMI + TruncatedSVD (a strong count-based alternative)
+Levy & Goldberg connect Word2Vec SGNS with a shifted PMI factorization and discuss SVD over shifted PPMI as an alternative spectral approach. 
+
+In Python, TruncatedSVD is the standard tool to compute a low-rank approximation without centering a sparse matrix. 
+
+Implementation sketch (high level):
+
+python
+Copy
+import numpy as np
+from collections import Counter, defaultdict
+from scipy.sparse import coo_matrix
+from sklearn.decomposition import TruncatedSVD
+
+def build_cooc(seqs, window=5):
+    vocab = sorted({w for s in seqs for w in s})
+    w2i = {w:i for i,w in enumerate(vocab)}
+    counts = Counter()
+    row, col, data = [], [], []
+
+    # word-context counts
+    for s in seqs:
+        for i, w in enumerate(s):
+            wi = w2i[w]
+            left = max(0, i-window)
+            right = min(len(s), i+window+1)
+            for j in range(left, right):
+                if j == i: 
+                    continue
+                cj = w2i[s[j]]
+                counts[(wi, cj)] += 1
+
+    for (wi, cj), v in counts.items():
+        row.append(wi); col.append(cj); data.append(v)
+    X = coo_matrix((data, (row, col)), shape=(len(vocab), len(vocab)))
+    return X, w2i, vocab
+
+def ppmi_matrix(X):
+    # X is sparse counts
+    X = X.tocsr()
+    total = X.sum()
+    sum_w = np.array(X.sum(axis=1)).ravel()
+    sum_c = np.array(X.sum(axis=0)).ravel()
+
+    rows, cols = X.nonzero()
+    vals = X.data
+    ppmi_vals = []
+    for r, c, v in zip(rows, cols, vals):
+        pmi = np.log((v * total) / (sum_w[r] * sum_c[c]))
+        ppmi_vals.append(max(pmi, 0.0))
+    return coo_matrix((ppmi_vals, (rows, cols)), shape=X.shape)
+
+def fit_ppmi_svd(seqs, dim=50, window=5):
+    X, w2i, vocab = build_cooc(seqs, window=window)
+    M = ppmi_matrix(X)
+    svd = TruncatedSVD(n_components=dim, random_state=42)
+    W = svd.fit_transform(M)     # word vectors
+    return svd, W, w2i, vocab
+Then, to embed each series, you map its words to rows of W (and you can define an <UNK> row as zeros or the mean vector).
+
+Transformer MLM on SAX words (contextual embeddings)
+BERT-style models are bidirectional transformers pretrained to predict masked tokens; the key idea is that masking forces the model to use both left and right context. 
+
+Hugging Face’s DataCollatorForLanguageModeling handles dynamic padding and random masking each epoch. 
+
+Practical minimal recipe:
+
+Build a word-level tokenizer over your SAX words (vocab is your unique words + special tokens).
+Train a small BertForMaskedLM on your tokenized sequences.
+Use the trained BertModel (without the MLM head) to produce embeddings:
+token-level: last_hidden_state
+series-level: pool (mean/max) or use [CLS] if you include it by construction.
+Key APIs you will use:
+
+transformers.BertConfig, transformers.BertForMaskedLM, transformers.Trainer, transformers.TrainingArguments 
+transformers.DataCollatorForLanguageModeling 
+TS2Vec as a direct “fit → encode → reuse embedding” stage
+TS2Vec’s official repo includes a working code example showing:
+
+model.fit(train_data)
+model.encode(test_data) for timestamp-level output
+model.encode(test_data, encoding_window='full_series') for a single vector per series 
